@@ -5,7 +5,8 @@
 - `네이버`, `naver`, `네이바`(오타), `www.naver.com` 처럼 **비슷하게만 써도** 찾아줍니다.
 - 애매하면(예: `은행` → 국민은행, 신한은행) 버튼으로 고르게 합니다.
 - 화면 아래 큰 버튼으로 **➕ 등록 / ✏️ 수정 / 🗑 삭제 / 📋 목록** 을 할 수 있습니다.
-- 등록된 가족(텔레그램 ID)만 쓸 수 있고, 데이터는 **암호화**되어 저장됩니다.
+- 등록된 사람(텔레그램 ID)만 쓸 수 있고, 데이터는 **암호화**되어 저장됩니다.
+- 엄마용 / 아빠용 봇을 **따로** 돌려서 서로의 비밀번호가 공유되지 않습니다.
 
 ## 사용 화면
 
@@ -21,35 +22,51 @@
 사이트 이름에 `네이버, naver` 처럼 쉼표로 여러 이름을 넣으면 어느 이름으로도 찾을 수 있습니다.
 입력한 비밀번호 메시지는 봇이 대화창에서 바로 지웁니다.
 
-## 설치 & 실행
+## 설치 & 실행 (엄마용 / 아빠용 따로)
 
-1. 텔레그램에서 **@BotFather** → `/newbot` 으로 봇을 만들고 토큰을 받습니다.
+엄마 봇과 아빠 봇은 **완전히 따로** 돌아갑니다. 봇마다 토큰, 허용 ID, 암호화 키, 데이터 파일이 다르므로
+엄마는 아빠 비밀번호를, 아빠는 엄마 비밀번호를 볼 수 없습니다.
+
+1. 텔레그램 **@BotFather** 에서 `/newbot` 을 **두 번** 해서 봇 2개를 만듭니다 (예: 엄마비번봇, 아빠비번봇).
 2. 설치:
    ```bash
    python3 -m venv .venv && source .venv/bin/activate
    pip install -r requirements.txt
-   cp .env.example .env
-   python bot.py --genkey      # 나온 값을 .env 의 SECRET_KEY 에 붙여넣기
+   cp .env.example mom.env
+   cp .env.example dad.env
    ```
-3. `.env` 에 `TELEGRAM_BOT_TOKEN` 을 넣고 실행합니다:
+3. 각 파일을 채웁니다. **네 줄 모두 서로 달라야 합니다.**
+
+   | | `mom.env` | `dad.env` |
+   |---|---|---|
+   | `TELEGRAM_BOT_TOKEN` | 엄마 봇 토큰 | 아빠 봇 토큰 |
+   | `ALLOWED_USER_IDS` | 엄마 ID | 아빠 ID |
+   | `SECRET_KEY` | `python bot.py --genkey` 결과 | `--genkey` 한 번 더 한 결과 |
+   | `DB_PATH` | `mom.db` | `dad.db` |
+
+4. 두 봇을 각각 실행합니다 (터미널 두 개, 또는 서비스 두 개):
    ```bash
-   set -a; source .env; set +a
-   python bot.py
+   python bot.py mom.env
+   python bot.py dad.env
    ```
-4. 부모님과 본인이 봇에게 아무 말이나 보내면 **텔레그램 ID** 를 알려줍니다.
-   그 숫자들을 `.env` 의 `ALLOWED_USER_IDS` 에 쉼표로 적고 봇을 다시 시작하세요.
+5. ID 를 모르면 `ALLOWED_USER_IDS` 를 비워둔 채 실행하고, 엄마가 엄마 봇에게 아무 말이나 보내면
+   봇이 엄마의 텔레그램 ID 를 알려줍니다. 그 숫자를 `mom.env` 에 적고 봇을 다시 시작하세요. 아빠도 같은 방법으로 합니다.
+   (자녀가 도와주려면 자녀 ID 도 쉼표로 추가하면 됩니다. 그래도 두 봇의 데이터는 서로 섞이지 않습니다.)
+
+**실수 방지 장치:** 데이터 파일(`mom.db`)은 처음 연 봇에게 묶입니다. 아빠 봇 설정에 실수로 `mom.db` 를 적거나
+다른 `SECRET_KEY` 를 넣으면 봇이 시작하지 않고 오류를 보여줍니다.
 
 봇은 계속 켜져 있어야 하므로 집 PC, 라즈베리파이, 또는 작은 클라우드 서버에서
 `systemd` / `tmux` / Docker 등으로 상시 실행하세요.
 
-## 설정 (`.env`)
+## 설정 파일 항목
 
 | 이름 | 설명 |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | BotFather 에게 받은 토큰 |
 | `ALLOWED_USER_IDS` | 봇을 쓸 수 있는 텔레그램 ID (쉼표 구분). 비어 있으면 아무도 못 씀 |
 | `SECRET_KEY` | 암호화 키 (`python bot.py --genkey`). **잃어버리면 저장된 비밀번호를 복구할 수 없습니다** |
-| `DB_PATH` | 데이터 파일 경로 (기본 `passwords.db`) |
+| `DB_PATH` | 데이터 파일 경로. 봇마다 달라야 함 |
 | `AUTO_DELETE_SECONDS` | 비밀번호 메시지를 N초 뒤 자동 삭제 (0 = 삭제 안 함) |
 
 ## 보안 주의사항
@@ -57,8 +74,8 @@
 - 텔레그램 봇 대화는 **종단간 암호화가 아닙니다.** 텔레그램 서버에 대화가 남을 수 있으니
   은행 공동인증서 비밀번호처럼 아주 중요한 것은 넣지 않는 걸 권합니다.
   `AUTO_DELETE_SECONDS` 를 켜면 대화창에 남는 시간을 줄일 수 있습니다.
-- `.env` 와 `passwords.db` 는 git 에 올리지 마세요 (`.gitignore` 에 포함됨).
-- `passwords.db` 는 가끔 백업하고, `SECRET_KEY` 는 따로 안전한 곳에 적어두세요.
+- `mom.env`, `dad.env`, `*.db` 는 git 에 올리지 마세요 (`.gitignore` 에 포함됨).
+- `mom.db`, `dad.db` 는 가끔 백업하고, 각 `SECRET_KEY` 는 따로 안전한 곳에 적어두세요.
 - 부모님 폰에 텔레그램 잠금(설정 → 개인정보 및 보안 → 암호 잠금)을 걸어두면 더 안전합니다.
 
 ## 테스트

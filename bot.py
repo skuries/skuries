@@ -32,7 +32,7 @@ from telegram.ext import (
 )
 
 import search
-from storage import Entry, Storage
+from storage import Entry, Storage, StorageMismatch
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -153,7 +153,7 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if update.message:
         await update.message.reply_text(
-            f"이 봇은 등록된 가족만 쓸 수 있어요.\n당신의 텔레그램 ID: {user.id if user else '?'}"
+            f"이 봇은 등록된 사람만 쓸 수 있어요.\n당신의 텔레그램 ID: {user.id if user else '?'}"
         )
     elif update.callback_query:
         await update.callback_query.answer()
@@ -399,7 +399,7 @@ def build_app(token: str, storage: Storage, allowed_ids: set[int], auto_delete: 
     app.bot_data["allowed_ids"] = allowed_ids
     family = filters.User(user_id=allowed_ids)
 
-    # 가장 먼저 실행되어 가족이 아닌 사람의 모든 요청(버튼 포함)을 막는다
+    # 가장 먼저 실행되어 허용되지 않은 사람의 모든 요청(버튼 포함)을 막는다
     app.add_handler(TypeHandler(Update, gate), group=-1)
     app.add_handler(CommandHandler("myid", myid))
 
@@ -437,12 +437,30 @@ def build_app(token: str, storage: Storage, allowed_ids: set[int], auto_delete: 
     return app
 
 
+def load_env_file(path: str) -> None:
+    """KEY=VALUE 형식의 설정 파일을 읽어 환경변수로 넣는다 (파일 값이 우선)."""
+    if not os.path.exists(path):
+        sys.exit(f"설정 파일이 없어요: {path}")
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            os.environ[k.strip()] = v.strip().strip('"').strip("'")
+
+
 def main() -> None:
     if "--genkey" in sys.argv:
         from cryptography.fernet import Fernet
 
         print(Fernet.generate_key().decode())
         return
+
+    # python bot.py mom.env  처럼 설정 파일을 지정하면 봇을 여러 개(엄마용/아빠용) 따로 돌릴 수 있다
+    env_files = [a for a in sys.argv[1:] if not a.startswith("-")]
+    for path in env_files:
+        load_env_file(path)
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     key = os.environ.get("SECRET_KEY")
@@ -453,7 +471,11 @@ def main() -> None:
     if not allowed:
         log.warning("ALLOWED_USER_IDS 가 비어 있어서 아무도 봇을 쓸 수 없어요. /myid 로 ID 를 확인하세요.")
 
-    storage = Storage(os.environ.get("DB_PATH", "passwords.db"), key)
+    try:
+        storage = Storage(os.environ.get("DB_PATH", "passwords.db"), key)
+        storage.bind_owner(token.split(":", 1)[0])
+    except StorageMismatch as e:
+        sys.exit(f"시작 실패: {e}")
     auto_delete = int(os.environ.get("AUTO_DELETE_SECONDS", "0"))
     app = build_app(token, storage, allowed, auto_delete)
     log.info("봇 시작")

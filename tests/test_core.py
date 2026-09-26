@@ -67,3 +67,35 @@ def test_app_builds(db):
 
     app = bot.build_app("123:ABC", db, {1}, 0)
     assert app.handlers
+
+
+def test_db_bound_to_one_bot(tmp_path):
+    from storage import StorageMismatch
+
+    key = Fernet.generate_key().decode()
+    path = str(tmp_path / "mom.db")
+    Storage(path, key).bind_owner("111")
+    Storage(path, key).bind_owner("111")  # 같은 봇은 OK
+    with pytest.raises(StorageMismatch):
+        Storage(path, key).bind_owner("222")  # 아빠 봇이 엄마 DB 를 열면 거부
+
+
+def test_wrong_key_rejected(tmp_path):
+    from storage import StorageMismatch
+
+    path = str(tmp_path / "mom.db")
+    Storage(path, Fernet.generate_key().decode())
+    with pytest.raises(StorageMismatch):
+        Storage(path, Fernet.generate_key().decode())
+
+
+def test_load_env_file(tmp_path, monkeypatch):
+    import bot
+
+    f = tmp_path / "mom.env"
+    f.write_text("# 주석\nDB_PATH=mom.db\nALLOWED_USER_IDS='1,2'\n", encoding="utf-8")
+    monkeypatch.delenv("DB_PATH", raising=False)
+    bot.load_env_file(str(f))
+    import os
+
+    assert os.environ["DB_PATH"] == "mom.db" and os.environ["ALLOWED_USER_IDS"] == "1,2"

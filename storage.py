@@ -4,7 +4,11 @@ import sqlite3
 import time
 from dataclasses import dataclass
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
+
+
+class StorageMismatch(Exception):
+    pass
 
 
 @dataclass
@@ -37,7 +41,38 @@ class Storage:
                 updated_at INTEGER NOT NULL
             )"""
         )
+        self.conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
         self.conn.commit()
+        self._check_key()
+
+    def _meta(self, key: str):
+        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def _set_meta(self, key: str, value) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+        self.conn.commit()
+
+    def _check_key(self) -> None:
+        """다른 암호화 키로 이 DB 를 열려고 하면 바로 멈춘다."""
+        check = self._meta("key_check")
+        if check is None:
+            self._set_meta("key_check", self._enc("ok"))
+            return
+        try:
+            self._dec(check)
+        except InvalidToken:
+            raise StorageMismatch("SECRET_KEY 가 이 DB 파일의 키와 달라요. 설정 파일을 확인하세요.")
+
+    def bind_owner(self, bot_id: str) -> None:
+        """DB 파일을 처음 연 봇에게 묶는다. 다른 봇이 같은 파일을 쓰면 멈춘다 (엄마/아빠 데이터 섞임 방지)."""
+        owner = self._meta("owner_bot_id")
+        if owner is None:
+            self._set_meta("owner_bot_id", bot_id)
+        elif owner != bot_id:
+            raise StorageMismatch(
+                f"이 DB 파일은 다른 봇(ID {owner}) 전용이에요. 봇마다 DB_PATH 를 따로 지정하세요."
+            )
 
     def _enc(self, value: str) -> bytes:
         return self.fernet.encrypt(value.encode())
