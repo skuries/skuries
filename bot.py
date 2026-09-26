@@ -1,0 +1,464 @@
+"""부모님용 아이디/비밀번호 알림 텔레그램 봇.
+
+사이트 이름을 보내면 가장 비슷한 사이트의 아이디와 비밀번호를 알려준다.
+아래 메뉴 버튼으로 등록/수정/삭제/목록 보기를 할 수 있다.
+"""
+
+import asyncio
+import warnings
+import html
+import logging
+import os
+import sys
+
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    ApplicationHandlerStop,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    TypeHandler,
+    filters,
+)
+
+import search
+from storage import Entry, Storage
+
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("pwbot")
+# 버튼 대화는 사용자별로 하나만 진행하므로 per_message 경고는 무시한다
+warnings.filterwarnings("ignore", message=".*per_message.*")
+
+BTN_ADD = "➕ 등록"
+BTN_EDIT = "✏️ 수정"
+BTN_DELETE = "🗑 삭제"
+BTN_LIST = "📋 목록"
+BTN_CANCEL = "취소"
+MENU = ReplyKeyboardMarkup(
+    [[KeyboardButton(BTN_ADD), KeyboardButton(BTN_EDIT)], [KeyboardButton(BTN_DELETE), KeyboardButton(BTN_LIST)]],
+    resize_keyboard=True,
+    is_persistent=True,
+    input_field_placeholder="사이트 이름을 입력하세요",
+)
+MENU_FILTER = filters.Text([BTN_ADD, BTN_EDIT, BTN_DELETE, BTN_LIST])
+CANCEL_FILTER = filters.Text([BTN_CANCEL])
+PLAIN_TEXT = filters.TEXT & ~filters.COMMAND & ~MENU_FILTER & ~CANCEL_FILTER
+
+FIELD_LABELS = {"name": "사이트 이름", "username": "아이디", "password": "비밀번호", "memo": "메모"}
+SKIP_WORDS = {"없음", "없어", "no", "-", "/skip"}
+
+(
+    ADD_NAME,
+    ADD_USER,
+    ADD_PW,
+    ADD_MEMO,
+    EDIT_QUERY,
+    EDIT_PICK,
+    EDIT_FIELD,
+    EDIT_VALUE,
+    DEL_QUERY,
+    DEL_PICK,
+    DEL_CONFIRM,
+) = range(11)
+
+
+# ---------- 공용 도우미 ----------
+
+def store(context: ContextTypes.DEFAULT_TYPE) -> Storage:
+    return context.bot_data["storage"]
+
+
+def format_entry(e: Entry) -> str:
+    lines = [
+        f"🔐 <b>{html.escape(e.name)}</b>",
+        f"아이디: <code>{html.escape(e.username)}</code>",
+        f"비밀번호: <code>{html.escape(e.password)}</code>",
+    ]
+    if e.memo:
+        lines.append(f"메모: {html.escape(e.memo)}")
+    lines.append("\n(글자를 누르면 복사돼요)")
+    return "\n".join(lines)
+
+
+def pick_keyboard(results: list[tuple[float, Entry]], prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(e.name, callback_data=f"{prefix}:{e.id}")] for _, e in results]
+    )
+
+
+async def delete_later(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int) -> None:
+    seconds = context.bot_data["auto_delete"]
+    if seconds <= 0:
+        return
+
+    async def _job():
+        await asyncio.sleep(seconds)
+        try:
+            await context.bot.delete_message(chat_id, message_id)
+        except Exception:  # 이미 지워졌거나 권한 없음
+            pass
+
+    context.application.create_task(_job())
+
+
+async def send_secret(update: Update, context: ContextTypes.DEFAULT_TYPE, e: Entry) -> None:
+    text = format_entry(e)
+    seconds = context.bot_data["auto_delete"]
+    if seconds > 0:
+        text += f"\n⏱ 이 메시지는 {seconds}초 뒤에 지워져요."
+    msg = await update.effective_chat.send_message(text, parse_mode=ParseMode.HTML, reply_markup=MENU)
+    await delete_later(context, msg.chat_id, msg.message_id)
+
+
+async def hide_user_message(update: Update) -> None:
+    """비밀번호가 담긴 사용자 메시지를 대화창에서 지운다 (실패해도 무시)."""
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+
+# ---------- 기본 명령 ----------
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "안녕하세요! 🙂\n\n"
+        "궁금한 <b>사이트 이름</b>을 그냥 보내주세요.\n"
+        "예) 네이버, 카카오, 국민은행\n\n"
+        "새 사이트는 아래 <b>➕ 등록</b> 버튼으로 추가할 수 있어요.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=MENU,
+    )
+
+
+async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(f"당신의 텔레그램 ID: {update.effective_user.id}")
+
+
+async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """허용 목록에 없는 사용자는 여기서 막는다. 허용 목록이 비어 있으면 아무도 못 쓴다."""
+    user = update.effective_user
+    if user and user.id in context.bot_data["allowed_ids"]:
+        return
+    if update.message:
+        await update.message.reply_text(
+            f"이 봇은 등록된 가족만 쓸 수 있어요.\n당신의 텔레그램 ID: {user.id if user else '?'}"
+        )
+    elif update.callback_query:
+        await update.callback_query.answer()
+    raise ApplicationHandlerStop
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.clear()
+    await update.effective_chat.send_message("취소했어요.", reply_markup=MENU)
+    return ConversationHandler.END
+
+
+# ---------- 찾기 ----------
+
+async def lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.message.text.strip()
+    results = search.find(query, store(context).all())
+    if not results:
+        await update.message.reply_text(
+            f"'{query}' 이름의 사이트를 못 찾았어요. 😥\n"
+            f"{BTN_ADD} 버튼으로 먼저 등록해 주세요.",
+            reply_markup=MENU,
+        )
+        return
+    if search.is_confident(results):
+        await send_secret(update, context, results[0][1])
+        return
+    await update.message.reply_text(
+        "어느 사이트인가요? 눌러주세요 👇", reply_markup=pick_keyboard(results, "show")
+    )
+
+
+async def show_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
+    e = store(context).get(int(q.data.split(":", 1)[1]))
+    if not e:
+        await q.edit_message_text("이미 삭제된 사이트예요.")
+        return
+    await q.message.delete()
+    await send_secret(update, context, e)
+
+
+async def list_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    entries = store(context).all()
+    if not entries:
+        await update.message.reply_text(f"아직 등록된 사이트가 없어요. {BTN_ADD} 를 눌러 추가하세요.", reply_markup=MENU)
+        return ConversationHandler.END
+    # 인라인 버튼은 메시지당 100개까지
+    for i in range(0, len(entries), 90):
+        chunk = entries[i : i + 90]
+        await update.message.reply_text(
+            f"등록된 사이트 {len(entries)}개 (눌러서 보기)" if i == 0 else "(계속)",
+            reply_markup=pick_keyboard([(1.0, e) for e in chunk], "show"),
+        )
+    return ConversationHandler.END
+
+
+# ---------- 등록 ----------
+
+async def add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.clear()
+    await update.message.reply_text(
+        "새 사이트를 등록할게요.\n\n1️⃣ <b>사이트 이름</b>을 입력하세요.\n"
+        "여러 이름으로 찾고 싶으면 쉼표로 구분하세요. 예) 네이버, naver",
+        parse_mode=ParseMode.HTML,
+        reply_markup=ReplyKeyboardMarkup([[BTN_CANCEL]], resize_keyboard=True),
+    )
+    return ADD_NAME
+
+
+async def add_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    name = update.message.text.strip()
+    context.user_data["name"] = name
+    same = [e for s, e in search.find(name, store(context).all()) if s == 1.0]
+    warn = f"\n(⚠️ '{same[0].name}' 이(가) 이미 있어요. 고치려면 취소 후 {BTN_EDIT} 를 쓰세요.)" if same else ""
+    await update.message.reply_text(f"2️⃣ <b>아이디</b>를 입력하세요.{html.escape(warn)}", parse_mode=ParseMode.HTML)
+    return ADD_USER
+
+
+async def add_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data["username"] = update.message.text.strip()
+    await update.message.reply_text("3️⃣ <b>비밀번호</b>를 입력하세요.", parse_mode=ParseMode.HTML)
+    return ADD_PW
+
+
+async def add_pw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data["password"] = update.message.text.strip()
+    await hide_user_message(update)
+    await update.effective_chat.send_message(
+        "4️⃣ <b>메모</b>가 있으면 입력하세요. (예: 공인인증서 비번은 따로)\n없으면 '없음' 이라고 보내세요.",
+        parse_mode=ParseMode.HTML,
+    )
+    return ADD_MEMO
+
+
+async def add_memo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    memo = update.message.text.strip()
+    if memo.lower() in SKIP_WORDS:
+        memo = ""
+    d = context.user_data
+    entry_id = store(context).add(d["name"], d["username"], d["password"], memo)
+    context.user_data.clear()
+    await update.message.reply_text("✅ 저장했어요!", reply_markup=MENU)
+    await send_secret(update, context, store(context).get(entry_id))
+    return ConversationHandler.END
+
+
+# ---------- 수정 / 삭제 공통: 사이트 고르기 ----------
+
+async def ask_site(update: Update, what: str) -> None:
+    await update.message.reply_text(
+        f"{what}할 <b>사이트 이름</b>을 입력하세요.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=ReplyKeyboardMarkup([[BTN_CANCEL]], resize_keyboard=True),
+    )
+
+
+async def choose_site(update: Update, context: ContextTypes.DEFAULT_TYPE, next_state: int, retry_state: int) -> int:
+    results = search.find(update.message.text.strip(), store(context).all())
+    if not results:
+        await update.message.reply_text("비슷한 사이트가 없어요. 다시 입력하거나 '취소' 를 누르세요.")
+        return retry_state
+    await update.message.reply_text("이 중에서 골라주세요 👇", reply_markup=pick_keyboard(results, "pick"))
+    return next_state
+
+
+# ---------- 수정 ----------
+
+async def edit_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.clear()
+    await ask_site(update, "수정")
+    return EDIT_QUERY
+
+
+async def edit_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    return await choose_site(update, context, EDIT_PICK, EDIT_QUERY)
+
+
+async def edit_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    e = store(context).get(int(q.data.split(":", 1)[1]))
+    if not e:
+        await q.edit_message_text("이미 삭제된 사이트예요.")
+        return ConversationHandler.END
+    context.user_data["entry_id"] = e.id
+    buttons = [[InlineKeyboardButton(label, callback_data=f"field:{f}")] for f, label in FIELD_LABELS.items()]
+    await q.edit_message_text(
+        f"<b>{html.escape(e.name)}</b> 의 무엇을 바꿀까요?",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    return EDIT_FIELD
+
+
+async def edit_field(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    field = q.data.split(":", 1)[1]
+    context.user_data["field"] = field
+    extra = "\n(메모를 지우려면 '없음')" if field == "memo" else ""
+    await q.edit_message_text(f"새 <b>{FIELD_LABELS[field]}</b>을(를) 입력하세요.{extra}", parse_mode=ParseMode.HTML)
+    return EDIT_VALUE
+
+
+async def edit_value(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    field = context.user_data["field"]
+    entry_id = context.user_data["entry_id"]
+    value = update.message.text.strip()
+    if field == "memo" and value.lower() in SKIP_WORDS:
+        value = ""
+    if field == "password":
+        await hide_user_message(update)
+    store(context).update(entry_id, field, value)
+    context.user_data.clear()
+    await update.effective_chat.send_message("✅ 바꿨어요!", reply_markup=MENU)
+    await send_secret(update, context, store(context).get(entry_id))
+    return ConversationHandler.END
+
+
+# ---------- 삭제 ----------
+
+async def del_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.clear()
+    await ask_site(update, "삭제")
+    return DEL_QUERY
+
+
+async def del_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    return await choose_site(update, context, DEL_PICK, DEL_QUERY)
+
+
+async def del_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    e = store(context).get(int(q.data.split(":", 1)[1]))
+    if not e:
+        await q.edit_message_text("이미 삭제된 사이트예요.")
+        return ConversationHandler.END
+    context.user_data["entry_id"] = e.id
+    await q.edit_message_text(
+        f"정말 <b>{html.escape(e.name)}</b> 을(를) 삭제할까요?",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("네, 삭제", callback_data="confirm:yes"),
+              InlineKeyboardButton("아니요", callback_data="confirm:no")]]
+        ),
+    )
+    return DEL_CONFIRM
+
+
+async def del_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    if q.data == "confirm:yes":
+        store(context).delete(context.user_data["entry_id"])
+        await q.edit_message_text("🗑 삭제했어요.")
+    else:
+        await q.edit_message_text("삭제하지 않았어요.")
+    context.user_data.clear()
+    await update.effective_chat.send_message("무엇을 도와드릴까요?", reply_markup=MENU)
+    return ConversationHandler.END
+
+
+# ---------- 조립 ----------
+
+async def menu_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """대화 도중에 메뉴 버튼을 누르면 하던 일을 버리고 그 메뉴로 간다."""
+    return await {
+        BTN_ADD: add_start,
+        BTN_EDIT: edit_start,
+        BTN_DELETE: del_start,
+        BTN_LIST: list_all,
+    }[update.message.text](update, context)
+
+
+def build_app(token: str, storage: Storage, allowed_ids: set[int], auto_delete: int) -> Application:
+    app = Application.builder().token(token).build()
+    app.bot_data["storage"] = storage
+    app.bot_data["auto_delete"] = auto_delete
+
+    app.bot_data["allowed_ids"] = allowed_ids
+    family = filters.User(user_id=allowed_ids)
+
+    # 가장 먼저 실행되어 가족이 아닌 사람의 모든 요청(버튼 포함)을 막는다
+    app.add_handler(TypeHandler(Update, gate), group=-1)
+    app.add_handler(CommandHandler("myid", myid))
+
+    conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("add", add_start, filters=family),
+            CommandHandler("edit", edit_start, filters=family),
+            CommandHandler("delete", del_start, filters=family),
+            MessageHandler(family & MENU_FILTER, menu_router),
+        ],
+        states={
+            ADD_NAME: [MessageHandler(PLAIN_TEXT, add_name)],
+            ADD_USER: [MessageHandler(PLAIN_TEXT, add_user)],
+            ADD_PW: [MessageHandler(PLAIN_TEXT, add_pw)],
+            ADD_MEMO: [MessageHandler(PLAIN_TEXT, add_memo), CommandHandler("skip", add_memo)],
+            EDIT_QUERY: [MessageHandler(PLAIN_TEXT, edit_query)],
+            EDIT_PICK: [CallbackQueryHandler(edit_pick, pattern=r"^pick:\d+$")],
+            EDIT_FIELD: [CallbackQueryHandler(edit_field, pattern=r"^field:\w+$")],
+            EDIT_VALUE: [MessageHandler(PLAIN_TEXT, edit_value)],
+            DEL_QUERY: [MessageHandler(PLAIN_TEXT, del_query)],
+            DEL_PICK: [CallbackQueryHandler(del_pick, pattern=r"^pick:\d+$")],
+            DEL_CONFIRM: [CallbackQueryHandler(del_confirm, pattern=r"^confirm:(yes|no)$")],
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel),
+            MessageHandler(CANCEL_FILTER, cancel),
+            MessageHandler(MENU_FILTER, menu_router),
+        ],
+        allow_reentry=True,
+    )
+    app.add_handler(conv)
+    app.add_handler(CommandHandler(["start", "help"], start, filters=family))
+    app.add_handler(CallbackQueryHandler(show_callback, pattern=r"^show:\d+$"))
+    app.add_handler(MessageHandler(family & PLAIN_TEXT, lookup))
+    return app
+
+
+def main() -> None:
+    if "--genkey" in sys.argv:
+        from cryptography.fernet import Fernet
+
+        print(Fernet.generate_key().decode())
+        return
+
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    key = os.environ.get("SECRET_KEY")
+    if not token or not key:
+        sys.exit("TELEGRAM_BOT_TOKEN 과 SECRET_KEY 환경변수를 설정하세요. (.env.example 참고)")
+
+    allowed = {int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x}
+    if not allowed:
+        log.warning("ALLOWED_USER_IDS 가 비어 있어서 아무도 봇을 쓸 수 없어요. /myid 로 ID 를 확인하세요.")
+
+    storage = Storage(os.environ.get("DB_PATH", "passwords.db"), key)
+    auto_delete = int(os.environ.get("AUTO_DELETE_SECONDS", "0"))
+    app = build_app(token, storage, allowed, auto_delete)
+    log.info("봇 시작")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
