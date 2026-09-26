@@ -163,16 +163,17 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def try_claim_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """t.me/봇이름?start=초대코드 링크로 들어온 첫 사람을 주인으로 등록한다."""
+    """주인이 아직 없으면 '시작'을 누른 첫 사람을 주인으로 등록한다.
+    초대 링크(t.me/봇이름?start=초대코드)로 들어와도 되고, 봇을 검색해서 그냥 '시작'을 눌러도 된다."""
     code = context.bot_data["invite_code"]
     st = store(context)
-    if not code or st.invite_used() or update.message.text != f"/start {code}":
+    if not code or st.invite_used() or update.message.text not in ("/start", f"/start {code}"):
         return False
     uid = update.effective_user.id
     st.claim_invite(uid)
     context.bot_data["allowed_ids"].add(uid)
     context.bot_data["family_filter"].add_user_ids(uid)
-    log.info("초대 링크로 사용자 %s 등록", uid)
+    log.info("첫 시작으로 사용자 %s 등록", uid)
     await update.message.reply_text("✅ 등록됐어요! 이제 이 봇은 당신만 쓸 수 있어요.")
     return True
 
