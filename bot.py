@@ -44,7 +44,8 @@ BTN_ADD = "➕ 등록"
 BTN_EDIT = "✏️ 수정"
 BTN_DELETE = "🗑 삭제"
 BTN_LIST = "📋 목록"
-BTN_CANCEL = "취소"
+BTN_CANCEL = "❌ 취소"
+BTN_SKIP = "⏭ 모름 (나중에 입력)"
 MENU = ReplyKeyboardMarkup(
     [[KeyboardButton(BTN_ADD), KeyboardButton(BTN_EDIT)], [KeyboardButton(BTN_DELETE), KeyboardButton(BTN_LIST)]],
     resize_keyboard=True,
@@ -52,11 +53,16 @@ MENU = ReplyKeyboardMarkup(
     input_field_placeholder="사이트 이름을 입력하세요",
 )
 MENU_FILTER = filters.Text([BTN_ADD, BTN_EDIT, BTN_DELETE, BTN_LIST])
-CANCEL_FILTER = filters.Text([BTN_CANCEL])
+# 버튼 말고 직접 쳐도 멈출 수 있게
+CANCEL_FILTER = filters.Text([BTN_CANCEL, "취소", "그만", "그만할래", "안할래", "처음으로"])
 PLAIN_TEXT = filters.TEXT & ~filters.COMMAND & ~MENU_FILTER & ~CANCEL_FILTER
+# 등록 중 매 단계에 보이는 버튼: 기억이 안 나면 건너뛰고, 그만두고 싶으면 취소
+CANCEL_KB = ReplyKeyboardMarkup([[BTN_CANCEL]], resize_keyboard=True, is_persistent=True)
+STEP_KB = ReplyKeyboardMarkup([[BTN_SKIP], [BTN_CANCEL]], resize_keyboard=True, is_persistent=True)
 
 FIELD_LABELS = {"name": "사이트 이름", "username": "아이디", "password": "비밀번호", "memo": "메모"}
-SKIP_WORDS = {"없음", "없어", "no", "-", "/skip"}
+SKIP_WORDS = {"없음", "없어", "-", "/skip", "모름", "몰라", "기억안남", "기억 안 나", BTN_SKIP}
+MISSING = "(아직 없음 — ✏️ 수정으로 채울 수 있어요)"
 
 (
     ADD_NAME,
@@ -82,8 +88,8 @@ def store(context: ContextTypes.DEFAULT_TYPE) -> Storage:
 def format_entry(e: Entry) -> str:
     lines = [
         f"🔐 <b>{html.escape(e.name)}</b>",
-        f"아이디: <code>{html.escape(e.username)}</code>",
-        f"비밀번호: <code>{html.escape(e.password)}</code>",
+        f"아이디: <code>{html.escape(e.username)}</code>" if e.username else f"아이디: {MISSING}",
+        f"비밀번호: <code>{html.escape(e.password)}</code>" if e.password else f"비밀번호: {MISSING}",
     ]
     if e.memo:
         lines.append(f"메모: {html.escape(e.memo)}")
@@ -180,7 +186,7 @@ async def try_claim_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
-    await update.effective_chat.send_message("취소했어요.", reply_markup=MENU)
+    await update.effective_chat.send_message("취소했어요. 저장된 건 없어요.", reply_markup=MENU)
     return ConversationHandler.END
 
 
@@ -230,15 +236,22 @@ async def list_all(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return ConversationHandler.END
 
 
+def skip_or(text: str) -> str:
+    """'모름'/'없음'/건너뛰기 버튼이면 빈 값, 아니면 입력값."""
+    text = text.strip()
+    return "" if text.lower() in SKIP_WORDS else text
+
+
 # ---------- 등록 ----------
 
 async def add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
     await update.message.reply_text(
         "새 사이트를 등록할게요.\n\n1️⃣ <b>사이트 이름</b>을 입력하세요.\n"
-        "여러 이름으로 찾고 싶으면 쉼표로 구분하세요. 예) 네이버, naver",
+        "여러 이름으로 찾고 싶으면 쉼표로 구분하세요. 예) 네이버, naver\n\n"
+        f"그만두려면 아래 <b>{BTN_CANCEL}</b> 를 누르세요.",
         parse_mode=ParseMode.HTML,
-        reply_markup=ReplyKeyboardMarkup([[BTN_CANCEL]], resize_keyboard=True),
+        reply_markup=CANCEL_KB,
     )
     return ADD_NAME
 
@@ -248,34 +261,45 @@ async def add_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data["name"] = name
     same = [e for s, e in search.find(name, store(context).all()) if s == 1.0]
     warn = f"\n(⚠️ '{same[0].name}' 이(가) 이미 있어요. 고치려면 취소 후 {BTN_EDIT} 를 쓰세요.)" if same else ""
-    await update.message.reply_text(f"2️⃣ <b>아이디</b>를 입력하세요.{html.escape(warn)}", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(
+        f"2️⃣ <b>아이디</b>를 입력하세요.\n기억이 안 나면 <b>{BTN_SKIP}</b> 를 누르세요.{html.escape(warn)}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=STEP_KB,
+    )
     return ADD_USER
 
 
 async def add_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data["username"] = update.message.text.strip()
-    await update.message.reply_text("3️⃣ <b>비밀번호</b>를 입력하세요.", parse_mode=ParseMode.HTML)
+    context.user_data["username"] = skip_or(update.message.text)
+    await update.message.reply_text(
+        f"3️⃣ <b>비밀번호</b>를 입력하세요.\n기억이 안 나면 <b>{BTN_SKIP}</b> 를 누르세요.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=STEP_KB,
+    )
     return ADD_PW
 
 
 async def add_pw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data["password"] = update.message.text.strip()
-    await hide_user_message(update)
+    context.user_data["password"] = skip_or(update.message.text)
+    if context.user_data["password"]:
+        await hide_user_message(update)
     await update.effective_chat.send_message(
-        "4️⃣ <b>메모</b>가 있으면 입력하세요. (예: 공인인증서 비번은 따로)\n없으면 '없음' 이라고 보내세요.",
+        f"4️⃣ <b>메모</b>가 있으면 입력하세요. (예: 공인인증서 비번은 따로)\n없으면 <b>{BTN_SKIP}</b> 를 누르세요.",
         parse_mode=ParseMode.HTML,
+        reply_markup=STEP_KB,
     )
     return ADD_MEMO
 
 
 async def add_memo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    memo = update.message.text.strip()
-    if memo.lower() in SKIP_WORDS:
-        memo = ""
+    memo = skip_or(update.message.text)
     d = context.user_data
     entry_id = store(context).add(d["name"], d["username"], d["password"], memo)
+    done = "✅ 저장했어요!"
+    if not d["username"] or not d["password"]:
+        done += f"\n빈 칸은 생각나면 {BTN_EDIT} 버튼으로 채워 주세요."
     context.user_data.clear()
-    await update.message.reply_text("✅ 저장했어요!", reply_markup=MENU)
+    await update.message.reply_text(done, reply_markup=MENU)
     await send_secret(update, context, store(context).get(entry_id))
     return ConversationHandler.END
 
@@ -286,14 +310,14 @@ async def ask_site(update: Update, what: str) -> None:
     await update.message.reply_text(
         f"{what}할 <b>사이트 이름</b>을 입력하세요.",
         parse_mode=ParseMode.HTML,
-        reply_markup=ReplyKeyboardMarkup([[BTN_CANCEL]], resize_keyboard=True),
+        reply_markup=CANCEL_KB,
     )
 
 
 async def choose_site(update: Update, context: ContextTypes.DEFAULT_TYPE, next_state: int, retry_state: int) -> int:
     results = search.find(update.message.text.strip(), store(context).all())
     if not results:
-        await update.message.reply_text("비슷한 사이트가 없어요. 다시 입력하거나 '취소' 를 누르세요.")
+        await update.message.reply_text(f"비슷한 사이트가 없어요. 다시 입력하거나 {BTN_CANCEL} 를 누르세요.")
         return retry_state
     await update.message.reply_text("이 중에서 골라주세요 👇", reply_markup=pick_keyboard(results, "pick"))
     return next_state
@@ -333,7 +357,7 @@ async def edit_field(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await q.answer()
     field = q.data.split(":", 1)[1]
     context.user_data["field"] = field
-    extra = "\n(메모를 지우려면 '없음')" if field == "memo" else ""
+    extra = "" if field == "name" else f"\n(비워 두려면 '{BTN_SKIP}' 또는 '없음')"
     await q.edit_message_text(f"새 <b>{FIELD_LABELS[field]}</b>을(를) 입력하세요.{extra}", parse_mode=ParseMode.HTML)
     return EDIT_VALUE
 
@@ -342,9 +366,12 @@ async def edit_value(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     field = context.user_data["field"]
     entry_id = context.user_data["entry_id"]
     value = update.message.text.strip()
-    if field == "memo" and value.lower() in SKIP_WORDS:
-        value = ""
-    if field == "password":
+    if field in ("username", "password", "memo"):
+        value = skip_or(value)
+    elif value in SKIP_WORDS:  # 사이트 이름은 비워둘 수 없다
+        await update.message.reply_text("사이트 이름은 꼭 필요해요. 다시 입력하거나 취소를 누르세요.")
+        return EDIT_VALUE
+    if field == "password" and value:
         await hide_user_message(update)
     store(context).update(entry_id, field, value)
     context.user_data.clear()

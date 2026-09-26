@@ -117,3 +117,19 @@ def test_app_loads_saved_owner(db):
     db.claim_invite(42)
     app = bot.build_app("123:ABC", db, set(), 0, "code")
     assert app.bot_data["allowed_ids"] == {42}
+
+
+def test_skip_leaves_field_empty():
+    import bot
+
+    assert bot.skip_or(bot.BTN_SKIP) == ""
+    assert bot.skip_or(" 모름 ") == ""
+    assert bot.skip_or("mom01") == "mom01"
+
+
+def test_entry_with_missing_fields_is_readable(db):
+    import bot
+
+    e = db.get(db.add("다음", "", ""))
+    text = bot.format_entry(e)
+    assert "아이디: (아직 없음" in text and "비밀번호: (아직 없음" in text
