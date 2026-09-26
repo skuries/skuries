@@ -7,3 +7,6 @@ venv/
 .pytest_cache/
 *.env
 !*.env.example
+logs/
+data/
+초대링크.txt

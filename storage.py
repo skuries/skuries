@@ -74,6 +74,19 @@ class Storage:
                 f"이 DB 파일은 다른 봇(ID {owner}) 전용이에요. 봇마다 DB_PATH 를 따로 지정하세요."
             )
 
+    def users(self) -> set[int]:
+        """초대 링크로 등록된 사용자 ID 들."""
+        raw = self._meta("users")
+        return {int(x) for x in raw.split(",") if x} if raw else set()
+
+    def invite_used(self) -> bool:
+        return self._meta("invite_used") is not None
+
+    def claim_invite(self, user_id: int) -> None:
+        """초대 링크는 한 번만 쓸 수 있다. 처음 누른 사람이 이 봇의 주인이 된다."""
+        self._set_meta("users", ",".join(str(u) for u in sorted(self.users() | {user_id})))
+        self._set_meta("invite_used", "1")
+
     def _enc(self, value: str) -> bytes:
         return self.fernet.encrypt(value.encode())
 

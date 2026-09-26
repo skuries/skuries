@@ -99,3 +99,21 @@ def test_load_env_file(tmp_path, monkeypatch):
     import os
 
     assert os.environ["DB_PATH"] == "mom.db" and os.environ["ALLOWED_USER_IDS"] == "1,2"
+
+
+def test_invite_is_one_time(tmp_path):
+    key = Fernet.generate_key().decode()
+    path = str(tmp_path / "mom.db")
+    s = Storage(path, key)
+    assert not s.invite_used() and s.users() == set()
+    s.claim_invite(7)
+    again = Storage(path, key)  # 재시작해도 유지
+    assert again.invite_used() and again.users() == {7}
+
+
+def test_app_loads_saved_owner(db):
+    import bot
+
+    db.claim_invite(42)
+    app = bot.build_app("123:ABC", db, set(), 0, "code")
+    assert app.bot_data["allowed_ids"] == {42}

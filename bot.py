@@ -151,6 +151,8 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if user and user.id in context.bot_data["allowed_ids"]:
         return
+    if user and update.message and await try_claim_invite(update, context):
+        return
     if update.message:
         await update.message.reply_text(
             f"이 봇은 등록된 사람만 쓸 수 있어요.\n당신의 텔레그램 ID: {user.id if user else '?'}"
@@ -158,6 +160,21 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif update.callback_query:
         await update.callback_query.answer()
     raise ApplicationHandlerStop
+
+
+async def try_claim_invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """t.me/봇이름?start=초대코드 링크로 들어온 첫 사람을 주인으로 등록한다."""
+    code = context.bot_data["invite_code"]
+    st = store(context)
+    if not code or st.invite_used() or update.message.text != f"/start {code}":
+        return False
+    uid = update.effective_user.id
+    st.claim_invite(uid)
+    context.bot_data["allowed_ids"].add(uid)
+    context.bot_data["family_filter"].add_user_ids(uid)
+    log.info("초대 링크로 사용자 %s 등록", uid)
+    await update.message.reply_text("✅ 등록됐어요! 이제 이 봇은 당신만 쓸 수 있어요.")
+    return True
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -391,13 +408,17 @@ async def menu_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     }[update.message.text](update, context)
 
 
-def build_app(token: str, storage: Storage, allowed_ids: set[int], auto_delete: int) -> Application:
+def build_app(
+    token: str, storage: Storage, allowed_ids: set[int], auto_delete: int, invite_code: str = ""
+) -> Application:
     app = Application.builder().token(token).build()
     app.bot_data["storage"] = storage
     app.bot_data["auto_delete"] = auto_delete
 
-    app.bot_data["allowed_ids"] = allowed_ids
-    family = filters.User(user_id=allowed_ids)
+    app.bot_data["allowed_ids"] = set(allowed_ids) | storage.users()
+    app.bot_data["invite_code"] = invite_code
+    family = filters.User(user_id=app.bot_data["allowed_ids"], allow_empty=False)
+    app.bot_data["family_filter"] = family
 
     # 가장 먼저 실행되어 허용되지 않은 사람의 모든 요청(버튼 포함)을 막는다
     app.add_handler(TypeHandler(Update, gate), group=-1)
@@ -468,8 +489,7 @@ def main() -> None:
         sys.exit("TELEGRAM_BOT_TOKEN 과 SECRET_KEY 환경변수를 설정하세요. (.env.example 참고)")
 
     allowed = {int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x}
-    if not allowed:
-        log.warning("ALLOWED_USER_IDS 가 비어 있어서 아무도 봇을 쓸 수 없어요. /myid 로 ID 를 확인하세요.")
+    invite_code = os.environ.get("INVITE_CODE", "")
 
     try:
         storage = Storage(os.environ.get("DB_PATH", "passwords.db"), key)
@@ -477,7 +497,12 @@ def main() -> None:
     except StorageMismatch as e:
         sys.exit(f"시작 실패: {e}")
     auto_delete = int(os.environ.get("AUTO_DELETE_SECONDS", "0"))
-    app = build_app(token, storage, allowed, auto_delete)
+    app = build_app(token, storage, allowed, auto_delete, invite_code)
+    if not app.bot_data["allowed_ids"]:
+        if invite_code and not storage.invite_used():
+            log.info("아직 주인이 없어요. 초대 링크(t.me/봇이름?start=%s)를 눌러 등록하세요.", invite_code)
+        else:
+            log.warning("쓸 수 있는 사람이 없어요. ALLOWED_USER_IDS 를 설정하세요.")
     log.info("봇 시작")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
